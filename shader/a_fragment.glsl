@@ -2,12 +2,27 @@ uniform vec2 resolution;
 uniform bool normalColor;
 uniform bool isCloud;
 uniform vec3 cameraPos;
-uniform float u_time;
 uniform vec3 spherePos;
 uniform vec3 lightPos;
 
+// Phase 1 tunables — wired to runtime UI in pg.js.
+uniform float cloudBoundsRadius;
+uniform float absorption;
+uniform float densityScale;
+uniform float noiseScale;
+uniform float coverage;
+uniform float hgG;
+uniform float stepSize;
+uniform float lightSteps;
+uniform float sunIntensity;
+uniform float ambientStrength;
+uniform float uTime;
+
 in vec4 t_fragPos;
 #define PI 3.1415926535897932384626433832795
+#define FOUR_PI 12.566370614359172
+#define MAX_VIEW_STEPS 160
+#define MAX_LIGHT_STEPS 16
 
 
 /* ------------------- Perlin Noise -----------------------
@@ -235,6 +250,65 @@ vec3 normal(vec3 p, float sd) {
 }
 
 
+// ----------------------- Volumetric cloud helpers -----------------------
+// Ray / sphere intersection centered at the origin. Returns (t_near, t_far).
+// A negative x component signals "no hit in front of the ray".
+vec2 raySphere(vec3 ro, vec3 rd, float radius) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) return vec2(1.0, -1.0);
+    float sq = sqrt(disc);
+    return vec2(-b - sq, -b + sq);
+}
+
+// Smooth spherical falloff so density tapers toward the bounds surface.
+float boundsMask(vec3 p) {
+    float r = length(p);
+    return 1.0 - smoothstep(cloudBoundsRadius * 0.55, cloudBoundsRadius, r);
+}
+
+// Shared density function — view + light loops read the same field (Phase 1).
+float sampleDensity(vec3 p) {
+    // Slow temporal drift keeps the field lively without blowing out the noise cost.
+    float n = cnoise(p * noiseScale + vec3(uTime * 0.05, 0.0, uTime * 0.03));
+    // cnoise ~ [-1.1, 1.1]; remap then threshold by coverage so coverage=1 → dense, =0 → clear.
+    n = n * 0.5 + 0.5;
+    float d = max(n - (1.0 - coverage), 0.0);
+    return d * boundsMask(p);
+}
+
+// Henyey-Greenstein phase. Normalised so its integral over the sphere is 1.
+float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+    return (1.0 - g2) / (FOUR_PI * pow(denom, 1.5));
+}
+
+// Beer-Lambert light-ray march from a view sample to the light, clipped to bounds.
+// Fixes B5 (no more 0.5-unit cap) and reuses sampleDensity so view/light agree.
+float lightMarch(vec3 p) {
+    vec3 toLight = lightPos - p;
+    float lightDist = length(toLight);
+    if (lightDist < 1e-4) return 1.0;
+    vec3 ld = toLight / lightDist;
+
+    vec2 tBounds = raySphere(p, ld, cloudBoundsRadius);
+    float tExit = max(tBounds.y, 0.0);
+    float marchDist = min(lightDist, tExit);
+    if (marchDist <= 0.0) return 1.0;
+
+    float lStep = marchDist / max(lightSteps, 1.0);
+    float opticalDepth = 0.0;
+    for (int i = 0; i < MAX_LIGHT_STEPS; i++) {
+        if (float(i) >= lightSteps) break;
+        vec3 sp = p + ld * lStep * (float(i) + 0.5);
+        opticalDepth += sampleDensity(sp) * lStep;
+    }
+    return exp(-absorption * opticalDepth * densityScale);
+}
+
+
 
 void main(void) {
     
@@ -296,137 +370,59 @@ void main(void) {
             discard;
         }
     }
-    // Cloud rendering following this tutorial
-    // https://www.youtube.com/watch?v=Qj_tK_mdRcA
+    // Volumetric cloud — Phase 1 rewrite.
+    // Bounds: analytical ray/sphere (B6), single forward integrator,
+    // correct Beer-Lambert (B3, B4), factored sampleDensity shared with light march.
     else {
-        // p2 is where ray exits the object. For now it assumes the object does not have holes.
-        vec3 p2 = cameraPos + dir * 100.0;
-        float dist2 = 0.0;
-        for (int i = 0; i < 50; i++) {
-            dist2 = sdf(p2);
-            p2 = p2 - dir * dist2;
-            if (dist2 < 0.0001 || dist2 > 1000.0) {
-                break;
+        vec2 tHit = raySphere(cameraPos, dir, cloudBoundsRadius);
+        if (tHit.y <= 0.0 || tHit.x >= tHit.y) discard;
+        float tEnter = max(tHit.x, 0.0);        // handles camera-inside-cloud
+        float tExit  = tHit.y;
+        float marchLen = tExit - tEnter;
+        if (marchLen <= 0.0) discard;
+
+        // Per-pixel hash jitter — breaks slab banding from the fixed step size.
+        float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+        vec3 entry = cameraPos + dir * tEnter;
+
+        float step = max(stepSize, 0.005);
+        int steps = int(min(marchLen / step, float(MAX_VIEW_STEPS)));
+
+        vec3 sunColor     = vec3(1.0, 0.96, 0.88) * sunIntensity;
+        vec3 ambientColor = vec3(0.38, 0.50, 0.72) * ambientStrength;
+
+        float viewTrans = 1.0;
+        vec3 scattered  = vec3(0.0);
+
+        for (int i = 0; i < MAX_VIEW_STEPS; i++) {
+            if (i >= steps) break;
+            if (viewTrans < 0.01) break;         // early-out on near-opaque integration
+
+            vec3 p3 = entry + dir * step * (float(i) + jitter);
+            float d = sampleDensity(p3);
+            if (d > 0.0) {
+                float sigma_t   = absorption * d * densityScale;
+                float lightTrans = lightMarch(p3);
+                vec3  toLight   = normalize(lightPos - p3);
+                float cosTheta  = dot(dir, toLight);
+                float phase     = hgPhase(cosTheta, hgG);
+
+                // HG is 1/(4π)-normalised; *FOUR_PI restores unit-intensity sun radiance.
+                vec3 inScatter = sunColor * lightTrans * phase * FOUR_PI + ambientColor;
+                scattered += viewTrans * sigma_t * inScatter * step;
+                viewTrans *= exp(-sigma_t * step);
             }
         }
-        float enterExitDist = 0.0;
-        float absorption = 0.2;
-        float lightTransmittance = 1.0;
-        if (dist < 0.0001 && dist2 < 0.0001)  {
-            enterExitDist = length(p-p2);
-            // ideally, one should fix the step size. step size used to change with distance.
-            // To accomodate, before accumulating distance, the noise was scaled by the size of the step.
-            // The 'denser' areas got amplified more.
-            // fixed : used a fixed step size, and find a way to determine whether or not the next step taken is outside the cloud
-            float step = 0.01;
-            float iterations = enterExitDist / step;
-            // dist3 is distance from point of entry into the cloud (from eye) to the point of exit from the cloud (in direction of camera view 'ray')
-            float dist3 = 0.0;
-            for(float i = 0.0; i < iterations; i++) {
-                if(i * step > enterExitDist) {
-                    break;
-                }
-                vec3 p3 = p + dir * step * i;
-                
-                if(lightTransmittance > 0.0) {
-                    // At each point p3, I now need to compute how much light is reached. 
-                    // low total sum of density cumulated while going through the cloud towards the light source  :==  brighter color
-                    // assume light source is outside the cloud
-                    // first find the point where light reaches the cloud, so we can stop cumulating when we reach that point.
 
-                    
-                    vec3 newDir = normalize(p3-lightPos);   // target = p3, source = lightPos
-                    vec3 lightReachFacePos = lightPos;
-                    float newStep = 0.01;
-                    float lightReachFacePos_DistToFace = 5.0;
-                    for(float j = 0.0; j < 50.0; j++) {
-                        lightReachFacePos = lightPos + newDir * newStep * j;
-                        lightReachFacePos_DistToFace = sdf(lightReachFacePos);
-                        if(lightReachFacePos_DistToFace < 0.1)
-                            break;
-                    }
-                    
+        float alpha = 1.0 - viewTrans;
+        if (alpha < 0.001) discard;
 
-                    /*
-                    vec3 newDir = normalize(lightPos); // taking light source as directional light
-                    vec3 lightReachFacePos = p3;
-                    float newStep = 0.01;
-                    float lightReachFacePos_DistToFace = 100.0;
-                    // now we know where light first comes in contact with the cloud when apporaching to p3
-                    for(float j = 0.0; j < 50.0; j++) {
-                        lightReachFacePos = p3 + newDir * 0.01 * j;
-                        lightReachFacePos_DistToFace = sdf(lightReachFacePos);
-                        if(lightReachFacePos_DistToFace < 0.1) {
-                            break;
-                        }
-                    }
-                    */
-
-
-                    vec3 p4 = p3;
-                    float distTo_lightReachFacePos = length(p3-lightReachFacePos);
-                    float iterationsToLight = distTo_lightReachFacePos / newStep;
-                    float lightTravelDistPoint = 0.0;
-                    float travelled = 0.0;
-                    if (iterationsToLight > 10.0) {
-                        newStep = distTo_lightReachFacePos / 10.0;
-                        iterationsToLight = 10.0;
-                    }
-                    for(float j = 0.0; j < iterationsToLight; j++) {
-                        p4 = p3 - newDir * newStep * j;
-                        travelled += newStep;
-                        // sample noise at p4
-                        if(travelled < distTo_lightReachFacePos)
-                            lightTravelDistPoint += max(cnoise(p4*5.0),0.0) ;
-                        else
-                        {
-                            break;
-                        }
-                        // dist3 += dist4;
-                    }
-
-                    /*
-                    // cloud gets less denser as we go away from center. No cloud if furhter than 0.5 units from center.
-                    float distFromCenter = length(p3);
-                    if(distFromCenter < 1.0) {
-                        dist3 += abs(cnoise(p3*5.0) * (1.0 - distFromCenter));
-                    }
-                    */
-                    dist3 += max(cnoise(p3*5.0) * sdfCube(p3, vec3(0.8)),0.0) * 0.25;
-                    lightTransmittance -= (exp(-absorption * lightTravelDistPoint * iterations * 0.5));
-                    if(lightTransmittance < 0.0) {
-                        lightTransmittance = 0.0;
-                    }
-                }
-            }
-
-
-            // bear lambert law
-            //float transmittance = min(max(1.0 - exp(-absorption * dist3), 0.0),1.0);
-            float transmittance = 1.0 - exp(-absorption * dist3);
-            lightTransmittance = 1.0 - lightTransmittance;
-
-
-            vec4 color = vec4(0.0);
-            if(normalColor == true) {
-                color = vec4(uv.x * lightTransmittance, uv.y * lightTransmittance, lightTransmittance, lightTransmittance*transmittance);
-            }
-            else {
-                color = vec4(lightTransmittance, lightTransmittance,lightTransmittance, lightTransmittance*transmittance + 0.01 );
-            }
-            gl_FragColor = color;
-            return;
-            /*
-            float step = enterExitDist / 10.0;
-            for(int i = 0; i < 10; i++) {
-                vec3 p3 = p + dir * step * float(i);
-                
-            }
-            */
+        vec3 col = scattered;
+        if (normalColor == true) {
+            col *= vec3(uv.x + 0.5, uv.y + 0.5, 1.0);
         }
-        else {
-            discard;
-        }
+        gl_FragColor = vec4(col, alpha);
+        return;
     }
 
 
